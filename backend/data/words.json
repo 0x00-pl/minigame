@@ -1,0 +1,5 @@
+[
+  { "word": "apple", "correct": "苹果", "wrong": "香蕉" },
+  { "word": "cat", "correct": "猫", "wrong": "狗" },
+  { "word": "sun", "correct": "太阳", "wrong": "月亮" }
+]
