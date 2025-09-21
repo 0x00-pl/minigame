@@ -111,6 +111,7 @@ onMounted(loadWord)
   background-position: left bottom;
   background-size: auto 100%; /* 只在垂直方向铺满，高度自适应；水平重复 */
   overflow: hidden;
+  transition: background-position-x 0.6s ease-out;
 }
 
 /* 龙舟固定位置，不随背景移动 */
