@@ -38,14 +38,15 @@
 
 <script setup>
 import { ref, onMounted, watchEffect } from 'vue'
+import { getWordsBatch } from '../api' // ✅ 使用批量API
 
 defineOptions({ name: 'GameView' })
 
 /** ===== 可调参数 ===== */
-const PREFETCH_TARGET = 6          // 队列目标长度
-const MAX_CONCURRENCY = 2          // 预取并发上限
-const FETCH_TIMEOUT_MS = 3000
-const LOADING_UI_DELAY_MS = 400
+const PREFETCH_TARGET = 8           // 队列目标长度（建议 6~12）
+const FETCH_TIMEOUT_MS = 2500       // 批量请求的超时（批量可适当放宽）
+const LOADING_UI_DELAY_MS = 400     // “等待中”延迟展示
+const MAX_BATCH_SIZE = 30           // 每次最大批量（避免一次塞太多）
 
 /** ===== 状态 ===== */
 const score = ref(0)
@@ -57,9 +58,7 @@ const currentQ = ref({
   opt1: { text: '', correct: false },
   opt2: { text: '', correct: false }
 })
-const queue = ref([])              // 缓存队列
-const inflight = new Set()         // 正在请求的 Promise
-const inflightCount = ref(0)       // ⚠️ 响应式地记录 in-flight 数量，便于观测“健康度”
+const queue = ref([])               // 题目缓存队列
 let isRefilling = false
 let destroyed = false
 
@@ -68,41 +67,21 @@ const showLoader = ref(false)
 let loaderTimer = null
 
 /** ===== 工具函数 ===== */
-function toQuestion(data) {
+function toQuestion(item) {
   const opts = [
-    { text: data.correct, correct: true },
-    { text: data.wrong, correct: false }
+    { text: item.correct, correct: true },
+    { text: item.wrong, correct: false }
   ].sort(() => Math.random() - 0.5)
-  return { word: data.word, opt1: opts[0], opt2: opts[1] }
+  return { word: item.word, opt1: opts[0], opt2: opts[1] }
 }
 
-function fetchWithTimeout(url, ms, init = {}) {
-  const ctrl = new AbortController()
-  const t = setTimeout(() => ctrl.abort(), ms)
-  return fetch(url, { ...init, signal: ctrl.signal, cache: 'no-store' })
-    .finally(() => clearTimeout(t))
-}
-
-async function fetchOne() {
-  const res = await fetchWithTimeout('/api/word', FETCH_TIMEOUT_MS)
-  if (!res.ok) throw new Error('HTTP ' + res.status)
-  const data = await res.json()
-  if (!data?.word || !data?.correct || !data?.wrong) {
-    throw new Error('数据格式不正确')
-  }
-  return toQuestion(data)
-}
-
-/** “健康度”恢复即清空错误提示 */
+/** 健康则清错 */
 function clearErrorIfHealthy() {
-  if ((queue.value.length + inflightCount.value) >= PREFETCH_TARGET) {
-    netError.value = ''
-  }
+  if (queue.value.length >= PREFETCH_TARGET) netError.value = ''
 }
-// 任何时刻队列长度或 in-flight 数变化，都尝试清理错误
 watchEffect(clearErrorIfHealthy)
 
-/** 仅在等待超过一定时长才显示“等待中”（防闪烁） */
+/** 延迟显示“等待中” */
 function startLoaderDelay() {
   stopLoaderDelay()
   loaderTimer = setTimeout(() => { showLoader.value = true }, LOADING_UI_DELAY_MS)
@@ -114,63 +93,50 @@ function stopLoaderDelay() {
   showLoader.value = false
 }
 
-/** ===== 队列补齐（稳定版） */
+/** ===== 批量补队列（一次一批，稳定不卡顿） ===== */
 async function fillQueue() {
   if (isRefilling || destroyed) return
   isRefilling = true
   try {
-    while (!destroyed && (queue.value.length + inflightCount.value) < PREFETCH_TARGET) {
-      // 启动新请求直到并发/目标受限
-      while (!destroyed
-        && inflightCount.value < MAX_CONCURRENCY
-        && (queue.value.length + inflightCount.value) < PREFETCH_TARGET) {
+    const need = Math.max(0, PREFETCH_TARGET - queue.value.length)
+    if (need === 0) return
 
-        const p = (async () => {
-          try {
-            inflightCount.value++
-            const q = await fetchOne()
-            if (!destroyed) {
-              queue.value.push(q)
-              clearErrorIfHealthy() // ✅ 入队后检查是否“健康”，健康则清错
-            }
-          } catch (e) {
-            // 网络慢时才给出提示；填满后自动清除
-            netError.value = '网络较慢，请稍候…'
-          } finally {
-            inflightCount.value--
-          }
-        })()
-        inflight.add(p)
-        // 完成后移除（不触发再填的递归）
-        p.finally(() => inflight.delete(p))
-      }
+    // 计算本次批量大小：缺口*2，最多 MAX_BATCH_SIZE
+    const batchSize = Math.min(MAX_BATCH_SIZE, Math.max(need * 2, need))
 
-      // 等任意一个请求完成再进入下一轮，避免忙等
-      if (inflight.size > 0) {
-        await Promise.race(Array.from(inflight))
-      }
-    }
+    const items = await getWordsBatch(batchSize, FETCH_TIMEOUT_MS)
+    // 映射成题目结构，压入队列
+    for (const it of items) queue.value.push(toQuestion(it))
+    clearErrorIfHealthy()
+  } catch (e) {
+    // 注意：如果是 Abort（超时），这里也会走到 catch。可以只提示“网络慢”，恢复后自动清除。
+    netError.value = '网络较慢，请稍候…'
   } finally {
     isRefilling = false
-    clearErrorIfHealthy() // ✅ 本轮结束再检查一次
   }
 }
 
-/** 取下一题：优先用缓存；若为空则单次等待网络 */
+/** 从队列里取下一题；若为空则单次批量拉取（不显示多条日志） */
 async function takeNext() {
   if (queue.value.length > 0) return queue.value.shift()
 
+  // 队列空：进入等待（延迟显示文案）
   isWaiting.value = true
   startLoaderDelay()
   try {
-    inflightCount.value++
-    const q = await fetchOne()
-    return q
+    // 直接批量拉一批（比如半个目标）
+    const batchSize = Math.max(1, Math.ceil(PREFETCH_TARGET / 2))
+    const items = await getWordsBatch(batchSize, FETCH_TIMEOUT_MS)
+    for (const it of items) queue.value.push(toQuestion(it))
+    clearErrorIfHealthy()
+    return queue.value.shift()
+  } catch (e) {
+    netError.value = '网络较慢，请稍候…'
+    throw e
   } finally {
-    inflightCount.value--
     isWaiting.value = false
     stopLoaderDelay()
-    // 取到题后异步补齐
+    // 后台再补一次，争取达成目标容量
     fillQueue()
   }
 }
@@ -179,22 +145,23 @@ async function takeNext() {
 async function check(correct) {
   if (correct) {
     score.value++
-    bgPos.value += 40 // 平滑偏移（CSS 有 transition）
+    bgPos.value += 40 // CSS 有 transition: background-position-x 实现平滑
   }
 
   try {
     const next = await takeNext()
     if (next) currentQ.value = next
   } catch {
-    // 忽略错误；UI 会根据 isWaiting/showLoader 呈现
+    // 忽略，UI 会显示等待
   }
 
-  // 尝试后台补齐（有锁不会重入）
+  // 试着后台补队列（有锁不会重入）
   fillQueue()
 }
 
 /** ===== 生命周期 ===== */
 onMounted(async () => {
+  // 首屏先批量补足，再出第一题（尽量避免首屏等待）
   await fillQueue()
   if (queue.value.length > 0) {
     currentQ.value = queue.value.shift()
