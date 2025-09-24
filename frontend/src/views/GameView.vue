@@ -38,15 +38,16 @@
 
 <script setup>
 import { ref, onMounted, watchEffect } from 'vue'
-import { getWordsBatch } from '../api' // ✅ 使用批量API
+import { getWordsBatch } from '../api'
 
 defineOptions({ name: 'GameView' })
 
 /** ===== 可调参数 ===== */
-const PREFETCH_TARGET = 8           // 队列目标长度（建议 6~12）
+const PREFETCH_TARGET = 32           // 队列目标长度（建议 6~12）
 const FETCH_TIMEOUT_MS = 2500       // 批量请求的超时（批量可适当放宽）
 const LOADING_UI_DELAY_MS = 400     // “等待中”延迟展示
-const MAX_BATCH_SIZE = 30           // 每次最大批量（避免一次塞太多）
+const MIN_BATCH_SIZE = 16
+const MAX_BATCH_SIZE = 32           // 每次最大批量（避免一次塞太多）
 
 /** ===== 状态 ===== */
 const score = ref(0)
@@ -102,7 +103,7 @@ async function fillQueue() {
     if (need === 0) return
 
     // 计算本次批量大小：缺口*2，最多 MAX_BATCH_SIZE
-    const batchSize = Math.min(MAX_BATCH_SIZE, Math.max(need * 2, need))
+    const batchSize = Math.max(MIN_BATCH_SIZE, Math.min(need * 2, MAX_BATCH_SIZE))
 
     const items = await getWordsBatch(batchSize, FETCH_TIMEOUT_MS)
     // 映射成题目结构，压入队列
